@@ -46,7 +46,8 @@ static ble_hid_callbacks_t *g_pCallbacks = NULL;
 static uint8_t g_keyboard_leds = 0;
 static bool g_auto_resume_advertising = true;
 /* 连接态路标广播：连接建立后仍保持广播，链路层因达到连接上限自动降级为不可连接广播 */
-static bool g_beacon_enabled = true;
+/* Diagnostic A/B build: keep GATT available but stop advertising while connected. */
+static bool g_beacon_enabled = false;
 static bool g_beacon_active = false;
 static uint16_t g_beacon_interval = BK_ADV_BEACON_INT_DEFAULT;
 // HID 配置
