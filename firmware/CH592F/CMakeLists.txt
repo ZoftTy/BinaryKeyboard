@@ -8,6 +8,24 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 project(CH592F C ASM)
 
+include(CheckCSourceCompiles)
+set(_bk_saved_required_flags "${CMAKE_REQUIRED_FLAGS}")
+set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} -Werror=attributes")
+check_c_source_compiles(
+    "__attribute__((interrupt(\"WCH-Interrupt-fast\"))) void test_isr(void) {}"
+    BK_CH592_HAS_WCH_INTERRUPT_FAST
+)
+set(CMAKE_REQUIRED_FLAGS "${_bk_saved_required_flags}")
+unset(_bk_saved_required_flags)
+if(NOT BK_CH592_HAS_WCH_INTERRUPT_FAST)
+    message(FATAL_ERROR
+        "The selected CH592F compiler does not support "
+        "interrupt(\"WCH-Interrupt-fast\"). "
+        "Use the MounRiver WCH RISC-V toolchain; a generic xpack GCC build "
+        "produces non-returning interrupt handlers and will not enumerate USB."
+    )
+endif()
+
 include(${CMAKE_CURRENT_SOURCE_DIR}/../cmake/BinaryKeyboardFirmware.cmake)
 
 set(TARGET_ELF ${PROJECT_NAME}.elf)
