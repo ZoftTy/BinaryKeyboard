@@ -8,7 +8,7 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 | :--- | :--- |
 | 芯片 | CH592F (RISC-V, BLE5.4) |
 | 角色 | 外设 (Peripheral) |
-| 连接数 | 单连接 |
+| 连接数 | 单连接（连接态仍保持“路标广播”，见下） |
 | 设备名称 | `BinaryKeyboard5KEY` / `BinaryKeyboardKNOB` |
 
 ## GATT 服务列表
@@ -21,6 +21,7 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 | 0x180F | Battery Service | 电池电量 |
 | 0x1812 | HID | 键盘、鼠标、多媒体输入 |
 | 0x1813 | Scan Parameters | 扫描参数（主机写、从机通知） |
+| 7f3a0001-6b2e-4c1d-9a8f-1e2d3c4b5a60 | 厂商自定义 | 事件通知 / 命令 / 状态 |
 
 ---
 
@@ -102,7 +103,54 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 
 绑定信息存储在 DataFlash 的 BLE SNV 保留扇区。当前编译参数下 SNV 从偏移 `0x7000` 开始，占用 256B，但底层按 4KB 扇区擦除，因此 `0x7000`～`0x7FFF` 都不能与应用数据复用。详见 [DataFlash 布局](./dataflash.md#ble-snv)。
 
-固件启用绑定记录，但同一时刻只支持一个活动连接。在 BLE 模式长按 `FN2` 会清除全部绑定并重启；主机端也要删除旧设备后重新配对。
+固件启用绑定记录，但同一时刻只支持一个活动连接（SNV 只有 1 个 bond 槽）。在 BLE 模式长按 `FN2` 会清除全部绑定并重启；主机端也要删除旧设备后重新配对。
+
+部分 Windows 电脑是“蓝牙适配器 → HID 主机”单条链路。浏览器（Chrome / Edge）的 Web Bluetooth 通过系统蓝牙栈访问这条链路上的 GATT，因此不需要第二条连接即可读取 `0x180F` 电量。详见 [连接态路标广播](./multi-connection-and-gatt-events.md)。
+
+---
+
+## 厂商自定义服务（事件）
+
+| 项 | 值 |
+| :-- | :-- |
+| Service | `7f3a0001-6b2e-4c1d-9a8f-1e2d3c4b5a60` |
+| Event（Notify） | `7f3a0002-6b2e-4c1d-9a8f-1e2d3c4b5a60` |
+| Command（Write） | `7f3a0003-6b2e-4c1d-9a8f-1e2d3c4b5a60` |
+| Status（Read） | `7f3a0004-6b2e-4c1d-9a8f-1e2d3c4b5a60` |
+
+### 事件包
+
+固定 4 字节包头，多字节整数小端：
+
+| 字节 | 含义 |
+| :-- | :-- |
+| 0 | 版本 `0x01` |
+| 1 | 事件类型 |
+| 2 | 序列号 seq（8-bit 循环） |
+| 3 | 负载长度 |
+| 4.. | 负载 |
+
+| 类型 | 值 | 负载 |
+| :-- | :-- | :-- |
+| `MACRO_TRIGGERED` | `0x01` | 预留 |
+| `LAYER_CHANGED` | `0x02` | `u8 old, u8 new, u8 current` |
+| `BATTERY_LOW` | `0x03` | `u8 level, u8 charge_state` |
+| `CUSTOM_TEXT` | `0x04` | 预留 |
+| `DEVICE_STATUS` | `0x05` | 12 字节状态快照 |
+| `KEY_EVENT` | `0x06` | 7 字节：键索引、边沿、动作、当前层 |
+| `FRAGMENT` | `0x10` | 原始包超过 `MTU-3` 时的分片封装 |
+
+### 权限
+
+| 特征值 | 权限 |
+| :-- | :-- |
+| Event | 可订阅；未加密连接即可订阅 |
+| Command | 写；要求已加密/绑定连接 |
+| Status | 只读；未加密可读，仅含状态计数 |
+
+按键事件流默认关闭。页面订阅 Event 后发送 Command `0x04 0x01` 才会在正常
+HID 输入之外旁路发送 `KEY_EVENT`；断链后自动关闭，不保存输入历史。服务不
+包含宏内容。
 
 ---
 
@@ -110,11 +158,26 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 
 ### 广播
 
-| 参数 | 值 | 单位 |
-| :--- | :--- | :--- |
-| 广播间隔最小 | 48 | 0.625ms → 30ms |
-| 广播间隔最大 | 80 | 0.625ms → 50ms |
-| 广播超时 | 60 | 秒 |
+| 参数 | 未连接 | 已连接（路标） | 单位 |
+| :--- | :--- | :--- | :--- |
+| 广播间隔 | 48–80 | 1600（1s） | 0.625ms |
+| 广播超时 | 60 秒 | 不限时 | — |
+| 广播类型 | `ADV_IND` | `ADV_IND` 请求，库在连接数达上限时降级为 `ADV_NONCONN_IND` | — |
+| 广播内容 | Flags、Appearance、设备名 | 同左 | — |
+| 扫描响应 | 16-bit UUID、自定义 128-bit UUID、连接参数 | 不发送（不可连接广播） | — |
+
+设备名必须放在 advertising 数据里：连接态路标广播没有扫描响应。
+
+### 路标广播（D 方案）
+
+链路建立后，固件会重新使能广播并切换到 1 s 低占空比。由于固件仍是单连接，
+协议栈发现从机连接数已达上限，会把这次广播自动降级为不可连接广播：
+
+- Windows 的 HID 连接完全不受影响；
+- Chrome 扫描时能看到设备名称，点击后附着到同一条链路读取电量 / 订阅事件；
+- 其他主机尝试连接会被链路拒绝，不会踢掉当前 HID 主机。
+
+可用自定义服务的 Command `0x01` / `0x02` 调整间隔或关闭。
 
 ### 连接
 
@@ -122,7 +185,7 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 | :--- | :--- | :--- |
 | 连接间隔 | 8 | 1.25ms → 10ms |
 | 从机延迟 | 20 | 连接事件 |
-| 监督超时 | 500 | 10ms → 5s |
+| 监督超时 | 800 | 10ms → 8s |
 
 ---
 
@@ -145,11 +208,14 @@ BinaryKeyboard 无线版基于 CH592F 的 BLE5.4 协议栈，实现 HID over GAT
 | 配置项 | 值 | 说明 |
 | :----- | :--- | :--- |
 | LIGHT 默认超时 | 1 分钟 | 以 DataFlash / Studio 配置为准，0=禁用 |
-| DEEP 默认延时 | LIGHT 后 1 分钟 | 总空闲默认约 2 分钟，0=禁用 |
+| DEEP 默认延时 | LIGHT 后 1 分钟 | 仅在 BLE 无活动连接时允许自动 DEEP |
 | 按键唤醒 | 启用 | 按键可唤醒休眠 |
 | USB 唤醒 | 启用 | USB 插入可唤醒 |
 
-USB 已完成枚举或检测到充电时不会进入自动低功耗。具体用户行为见 [无线款使用手册](./manual.md)，实现见 `kbd_mode.c` 和 DataFlash 中的 system 配置。
+USB 已完成枚举、检测到充电或 BLE 仍有活动连接时不会进入自动 DEEP。BLE
+连接空闲时仍可进入 LIGHT 保持链路。具体用户行为见
+[无线款使用手册](./manual.md)，实现见 `kbd_mode.c` 和 DataFlash 中的
+system 配置。
 
 ---
 

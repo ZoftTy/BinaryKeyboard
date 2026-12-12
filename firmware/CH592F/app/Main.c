@@ -18,6 +18,7 @@
 #include "kbd_command.h"
 #include "kbd_rgb.h"
 #include "kbd_log.h"
+#include "bk_gatt_service.h"
 
 /* 硬件抽象层 */
 #include "key.h"
@@ -55,8 +56,11 @@ int main(void)
     /* Shutdown uses a software reset after GPIO wake. Capture the retained
      * marker and latched GPIO source before peripheral initialization clears it. */
     uint8_t deep_wake_marker = R8_GLOB_RESET_KEEP;
+    uint8_t boot_reset_status = R8_RESET_STATUS & RB_RESET_FLAG;
     uint32_t deep_wake_gpioa_flags = GPIOA_ReadITFlagPort();
     uint32_t deep_wake_gpiob_flags = GPIOB_ReadITFlagPort();
+    BK_GATT_SetBootResetStatus(boot_reset_status);
+    BK_GATT_SetBootKeepMarker(deep_wake_marker);
     SYS_ResetKeepBuf(0u);
 
 #if (defined(DCDC_ENABLE)) && (DCDC_ENABLE == TRUE)

@@ -20,7 +20,7 @@ extern "C" {
 
 /* ==================== 协议版本 ==================== */
 
-#define BK_GATT_PROTO_VERSION   0x01u  /* 当前事件包格式版本 */
+#define BK_GATT_PROTO_VERSION   0x02u  /* 当前事件包格式版本 */
 #define BK_GATT_PROTO_MIN       0x01u  /* 支持的最低版本 */
 
 /* ==================== 128-bit UUID ==================== */
@@ -158,13 +158,20 @@ typedef struct __attribute__((packed))
     uint8_t  fw_major;
     uint8_t  fw_minor;
     uint8_t  fw_patch;
-    uint8_t  reserved;
+    uint8_t  reserved;               /* v1 compatibility byte */
+    uint8_t  last_disconnect_reason; /* HCI/LL termination reason */
+    uint8_t  reset_status;           /* R8_RESET_STATUS low bits at boot */
+    uint8_t  adv_restore_failures;   /* 广播恢复 API 失败次数 */
+    uint8_t  link_down_count;        /* 断链次数，8-bit 饱和 */
+    uint16_t hid_tx_busy;            /* HID 通知遇到 blePending 的次数 */
+    uint16_t hid_tx_fail;            /* HID 通知其它失败次数 */
+    uint32_t uptime_s;               /* 本次启动后的运行秒数 */
 } bk_status_t;
 
 #define BK_STATUS_SIZE  ((uint8_t)sizeof(bk_status_t))
 
 /* 协议布局与浏览器端固定偏移一一对应，编译期阻止结构体意外增宽。 */
-typedef char bk_status_layout_must_be_18[(sizeof(bk_status_t) == 18u) ? 1 : -1];
+typedef char bk_status_layout_must_be_30[(sizeof(bk_status_t) == 30u) ? 1 : -1];
 typedef char bk_device_status_layout_must_be_12[
     (sizeof(bk_device_status_payload_t) == 12u) ? 1 : -1];
 typedef char bk_key_event_layout_must_be_7[

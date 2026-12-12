@@ -79,7 +79,7 @@ extern "C"
 #define KBD_BLE_CONN_INT_MIN 8   /**< 10ms */
 #define KBD_BLE_CONN_INT_MAX 8   /**< 10ms */
 #define KBD_BLE_SLAVE_LATENCY 20 /**< 从机延迟 */
-#define KBD_BLE_CONN_TIMEOUT 500 /**< 5秒超时 */
+#define KBD_BLE_CONN_TIMEOUT 800 /**< 8秒监督超时，容忍短暂协议栈停顿 */
 
 /** 配对模式 */
 #define KBD_BLE_PAIRING_MODE GAPBOND_PAIRING_MODE_WAIT_FOR_REQ

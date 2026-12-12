@@ -163,6 +163,9 @@ extern uint8_t bleHidTaskId;
 #define BLE_HID_PARAM_UPDATE_EVT        0x0001
 #define BLE_HID_PHY_UPDATE_EVT          0x0002
 #define BLE_HID_SECURITY_REQ_EVT        0x0004
+#define BLE_HID_ADV_RESTORE_EVT         0x0008
+#define BLE_HID_ADV_RECOVERY_EVT        0x0010
+#define BLE_HID_APP_STATE_EVT           0x0020
 
 #ifdef __cplusplus
 }

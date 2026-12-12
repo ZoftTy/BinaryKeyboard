@@ -72,6 +72,33 @@ void BK_GATT_OnDisconnected(uint16_t connHandle);
 void BK_GATT_ReportAdvState(bool enabled, bool beacon);
 
 /**
+ * @brief 记录断链原因与次数
+ * @param reason HCI/链路层终止原因
+ */
+void BK_GATT_ReportLinkDisconnected(uint8_t reason);
+
+/**
+ * @brief 记录广播恢复失败
+ */
+void BK_GATT_ReportAdvRestoreFailure(void);
+
+/**
+ * @brief 记录本次启动时的复位状态
+ */
+void BK_GATT_SetBootResetStatus(uint8_t resetStatus);
+
+/**
+ * @brief 接收复位保持字节中的断链诊断标记
+ */
+void BK_GATT_SetBootKeepMarker(uint8_t marker);
+
+/**
+ * @brief 记录 HID 通知发送结果，用于区分 HID 拥塞与自定义事件拥塞
+ * @param status SUCCESS / blePending / 其它协议栈错误
+ */
+void BK_GATT_ReportHidTxResult(uint8_t status);
+
+/**
  * @brief 由 BLE 层同步当前连接数与上限
  */
 void BK_GATT_SetConnectionCount(uint8_t count, uint8_t maxCount);

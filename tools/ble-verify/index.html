@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BinaryKeyboard BLE 验证台</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; padding: 28px;
+      font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+      background: #0a1420; color: #e6f2f0;
+    }
+    h1 { font-size: 20px; margin: 0 0 6px; }
+    p.hint { color: #8aa6b3; margin: 0 0 18px; }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
+    button {
+      padding: 8px 14px; border-radius: 8px; cursor: pointer;
+      border: 1px solid #2a5c68; background: #14293a; color: #dff2ee;
+    }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    .card { background: #102235; border: 1px solid #23455a; border-radius: 10px; padding: 12px 14px; }
+    .card .k { color: #7fa3b2; font-size: 12px; }
+    .card .v { font-size: 20px; font-weight: 600; margin-top: 2px; }
+    pre {
+      background: #071420; border: 1px solid #1d3a4a; border-radius: 10px;
+      padding: 12px; max-height: 46vh; overflow: auto; font-size: 12px;
+    }
+    .err { color: #ff9aa2; }
+    .ok { color: #57e0bd; }
+  </style>
+</head>
+<body>
+<h1>BinaryKeyboard BLE 验证台</h1>
+<p class="hint">
+  用 Chrome / Edge 打开。键盘已连接电脑时也能发现它：固件保持连接态路标广播，
+  浏览器会附着到 Windows 已建立的同一条链路。
+</p>
+
+<div class="row">
+  <button id="connect">连接设备</button>
+  <button id="disconnect" disabled>断开</button>
+  <button id="readStatus" disabled>读 Status</button>
+  <button id="emitStatus" disabled>请求状态事件</button>
+  <button id="keyEvents" disabled>按键事件流：关</button>
+  <button id="beaconOn" disabled>路标广播：开</button>
+  <button id="beaconOff" disabled>路标广播：关</button>
+  <button id="clear" disabled>清空日志</button>
+</div>
+
+<div class="cards">
+  <div class="card"><div class="k">电量 (0x180F/0x2A19)</div><div class="v" id="battery">--</div></div>
+  <div class="card"><div class="k">事件计数</div><div class="v" id="evtCount">0</div></div>
+  <div class="card"><div class="k">丢弃 / 通知失败</div><div class="v" id="drops">--</div></div>
+  <div class="card"><div class="k">连接状态</div><div class="v" id="conn">未连接</div></div>
+  <div class="card"><div class="k">最近按键</div><div class="v" id="lastKey">--</div></div>
+</div>
+
+<pre id="log"></pre>
+
+<script>
+/* 与固件 bk_gatt_config.h 保持一致 */
+const SVC        = '7f3a0001-6b2e-4c1d-9a8f-1e2d3c4b5a60';
+const CH_EVENT   = '7f3a0002-6b2e-4c1d-9a8f-1e2d3c4b5a60';
+const CH_COMMAND = '7f3a0003-6b2e-4c1d-9a8f-1e2d3c4b5a60';
+const CH_STATUS  = '7f3a0004-6b2e-4c1d-9a8f-1e2d3c4b5a60';
+const BATT_SVC   = 0x180f;
+const BATT_CH    = 0x2a19;
+
+const EVT = {
+  0x01: 'MACRO_TRIGGERED',
+  0x02: 'LAYER_CHANGED',
+  0x03: 'BATTERY_LOW',
+  0x04: 'CUSTOM_TEXT',
+  0x05: 'DEVICE_STATUS',
+  0x06: 'KEY_EVENT',
+  0x10: 'FRAGMENT',
+};
+
+const $ = (id) => document.getElementById(id);
+const state = {
+  device: null, server: null, eventCh: null, cmdCh: null, statusCh: null,
+  batteryCh: null, evtCount: 0, frags: new Map(),
+  manualDisconnect: false, reconnectTimer: null, reconnectAttempts: 0,
+  keyEventStreamDesired: false, listenerDevice: null,
+};
+
+function log(msg, cls) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  const line = `[${t}] ${msg}`;
+  const el = document.createElement('div');
+  if (cls) el.className = cls;
+  el.textContent = line;
+  $('log').prepend(el);
+}
+
+function setConnected(on) {
+  $('connect').disabled = on;
+  for (const id of ['disconnect', 'readStatus', 'emitStatus', 'keyEvents', 'beaconOn', 'beaconOff', 'clear']) {
+    $(id).disabled = !on;
+  }
+  $('conn').textContent = on ? '已连接' : '未连接';
+  if (!on) $('keyEvents').textContent = '按键事件流：关';
+}
+
+function decodeStatus(bytes) {
+  if (bytes.length < 18) {
+    throw new Error(`Status 长度不足：${bytes.length}/18`);
+  }
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const f = v.getUint8(11);
+  const extended = bytes.length >= 30;
+  return {
+    version: v.getUint8(0),
+    queueDepth: v.getUint8(2),
+    queueCap: v.getUint8(3),
+    dropped: v.getUint16(4, true),
+    notifyFail: v.getUint16(6, true),
+    connCount: v.getUint8(8),
+    maxConn: v.getUint8(9),
+    rateMs: v.getUint8(10),
+    advInterval: v.getUint16(12, true),
+    fw: `${v.getUint8(14)}.${v.getUint8(15)}.${v.getUint8(16)}`,
+    lastDisconnectReason: extended ? v.getUint8(18) : null,
+    resetStatus: extended ? v.getUint8(19) : null,
+    advRestoreFailures: extended ? v.getUint8(20) : null,
+    linkDownCount: extended ? v.getUint8(21) : null,
+    hidTxBusy: extended ? v.getUint16(22, true) : null,
+    hidTxFail: extended ? v.getUint16(24, true) : null,
+    uptime: extended ? v.getUint32(26, true) : null,
+    flags: {
+      advertising: !!(f & 0x01),
+      beacon: !!(f & 0x02),
+      connected: !!(f & 0x04),
+      lightSleep: !!(f & 0x08),
+      subscribed: !!(f & 0x10),
+      txBusy: !!(f & 0x20),
+      keyEvents: !!(f & 0x40),
+    },
+    raw: bytes,
+  };
+}
+
+function formatDisconnectReason(code) {
+  if (code === null) return 'n/a';
+  const names = {
+    0x08: '连接监督超时',
+    0x13: '远端主机主动断开',
+    0x16: '本机主动断开',
+    0x22: '链路层无响应',
+    0x28: '参数更新时间已过',
+    0x3b: '连接参数不可接受',
+    0x3e: '连接建立失败',
+  };
+  return `${names[code] || '未知原因'} (0x${code.toString(16).padStart(2, '0')})`;
+}
+
+function showStatus(value) {
+  const bytes = value instanceof Uint8Array
+    ? value
+    : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  const s = decodeStatus(bytes);
+  $('drops').textContent = `${s.dropped} / ${s.notifyFail}`;
+  const recovery = s.lastDisconnectReason === null
+    ? ''
+    : ` lastDisconnect=${formatDisconnectReason(s.lastDisconnectReason)} ` +
+      `reset=${s.resetStatus} advFail=${s.advRestoreFailures} ` +
+      `linkDown=${s.linkDownCount} hidBusy=${s.hidTxBusy} ` +
+      `hidFail=${s.hidTxFail} uptime=${s.uptime}s`;
+  log(
+    `Status v${s.version} fw${s.fw} conn=${s.connCount}/${s.maxConn} ` +
+    `q=${s.queueDepth}/${s.queueCap} dropped=${s.dropped} fail=${s.notifyFail} ` +
+    `rate=${s.rateMs}ms adv=${s.advInterval}(0.625ms) ` +
+    `flags=${JSON.stringify(s.flags)}${recovery}`,
+    'ok'
+  );
+}
+
+function showDeviceStatus(payload) {
+  if (payload.length < 12) {
+    log(`DEVICE_STATUS 长度不足：${payload.length}/12`, 'err');
+    return;
+  }
+  const v = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const flags = v.getUint8(0);
+  const dropped = v.getUint16(8, true);
+  const notifyFail = v.getUint16(10, true);
+  $('drops').textContent = `${dropped} / ${notifyFail}`;
+  log(
+    `DEVICE_STATUS battery=${v.getUint8(3)}% charge=${v.getUint8(4)} ` +
+    `layer=${v.getUint8(5)} conn=${v.getUint8(1)}/${v.getUint8(2)} ` +
+    `q=${v.getUint8(6)} dropped=${dropped} fail=${notifyFail} flags=0x${flags.toString(16).padStart(2, '0')}`,
+    'ok'
+  );
+}
+
+function showKeyEvent(payload) {
+  if (payload.length < 7) {
+    log(`KEY_EVENT 长度不足：${payload.length}/7`, 'err');
+    return;
+  }
+  const fn = payload[0] >= 0x80;
+  const id = fn ? payload[0] - 0x80 + 1 : payload[0] + 1;
+  const stateName = ['按下', '释放', 'FN 单击', 'FN 长按'][payload[1]] || `state${payload[1]}`;
+  const label = `${fn ? 'FN' : 'K'}${id}`;
+  $('lastKey').textContent = `${label} ${stateName}`;
+  log(
+    `KEY_EVENT ${label} ${stateName} action=0x${payload[2].toString(16).padStart(2, '0')} ` +
+    `modifier=0x${payload[3].toString(16).padStart(2, '0')} ` +
+    `param=${payload[4]}/${payload[5]} layer=${payload[6]}`,
+    'ok'
+  );
+}
+
+function handleEventPacket(bytes) {
+  if (bytes.length < 4) return;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const ver = v.getUint8(0), type = v.getUint8(1), seq = v.getUint8(2), len = v.getUint8(3);
+  if ((ver !== 0x01 && ver !== 0x02) || len + 4 > bytes.length) {
+    log(`非法事件包 ver=${ver} len=${len}/${bytes.length}`);
+    return;
+  }
+  const payload = bytes.slice(4, 4 + len);
+
+  /* 分片重组 */
+  if (type === 0x10) {
+    if (payload.length < 5) return;
+    const pv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+    const origType = pv.getUint8(0);
+    const total = pv.getUint16(1, true);
+    const idx = pv.getUint8(3), cnt = pv.getUint8(4);
+    const chunk = payload.slice(5);
+    if (cnt === 0 || idx >= cnt || total < 4) {
+      log(`非法分片 seq=${seq} idx=${idx}/${cnt} total=${total}`, 'err');
+      return;
+    }
+    const key = `${seq}:${origType}:${total}`;
+    let entry = state.frags.get(key);
+    if (!entry) { entry = { parts: [], got: 0, cnt }; state.frags.set(key, entry); }
+    if (entry.cnt !== cnt) {
+      log(`分片参数不一致 ${key}`, 'err');
+      state.frags.delete(key);
+      return;
+    }
+    if (entry.parts[idx]) return;
+    entry.parts[idx] = chunk;
+    entry.got++;
+    if (entry.got === cnt && entry.parts.every(Boolean)) {
+      state.frags.delete(key);
+      const merged = new Uint8Array(total);
+      let off = 0;
+      for (const p of entry.parts) { merged.set(p, off); off += p.length; }
+      log(`分片重组完成 type=${origType} total=${total}B`, 'ok');
+      handleEventPacket(merged);
+    }
+    return;
+  }
+
+  state.evtCount++;
+  $('evtCount').textContent = String(state.evtCount);
+
+  const name = EVT[type] || `0x${type.toString(16)}`;
+  if (type === 0x05) {
+    showDeviceStatus(payload);
+    return;
+  }
+  if (type === 0x02) {
+    log(`LAYER_CHANGED seq=${seq} ${payload[0]} -> ${payload[1]} (current ${payload[2]})`, 'ok');
+    return;
+  }
+  if (type === 0x03) {
+    log(`BATTERY_LOW seq=${seq} level=${payload[0]}% charge=${payload[1]}`, 'ok');
+    return;
+  }
+  if (type === 0x06) {
+    showKeyEvent(payload);
+    return;
+  }
+  log(`${name} seq=${seq} len=${payload.length} hex=${[...payload].map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
+}
+
+async function readBattery() {
+  if (!state.batteryCh) return;
+  const v = await state.batteryCh.readValue();
+  $('battery').textContent = `${v.getUint8(0)}%`;
+}
+
+function scheduleAutoReconnect() {
+  if (state.manualDisconnect || !state.device) return;
+  if (state.reconnectTimer !== null) return;
+  state.reconnectAttempts++;
+  if (state.reconnectAttempts === 1 || state.reconnectAttempts % 10 === 0) {
+    log(`等待设备重新广播，自动重连第 ${state.reconnectAttempts} 次…`);
+  }
+  const retryDelay = state.reconnectAttempts <= 10
+    ? 1000
+    : state.reconnectAttempts <= 30
+      ? 2000
+      : 5000;
+  state.reconnectTimer = setTimeout(async () => {
+    state.reconnectTimer = null;
+    if (state.manualDisconnect || state.server?.connected) return;
+    try {
+      await connectServices();
+    } catch {
+      scheduleAutoReconnect();
+    }
+  }, retryDelay);
+}
+
+async function setKeyEventStream(on, persist = true) {
+  if (!state.cmdCh || !state.server?.connected) return;
+  try {
+    await state.cmdCh.writeValueWithoutResponse(new Uint8Array([0x04, on ? 1 : 0]));
+    state.keyEventStreamDesired = on;
+    $('keyEvents').textContent = `按键事件流：${on ? '开' : '关'}`;
+    log(`按键事件流已${on ? '开启' : '关闭'}`, 'ok');
+  } catch (e) {
+    if (persist) {
+      log(`按键事件流设置失败：${e.message}`, 'err');
+    }
+  }
+}
+
+async function connectServices() {
+  if (!state.device) throw new Error('没有已授权设备');
+  state.server = await state.device.gatt.connect();
+  log('GATT 已连接（与 Windows HID 共用同一条链路）', 'ok');
+
+  /* 电量 */
+  try {
+    const battSvc = await state.server.getPrimaryService(BATT_SVC);
+    state.batteryCh = await battSvc.getCharacteristic(BATT_CH);
+    await readBattery();
+    state.batteryCh.addEventListener('characteristicvaluechanged', (e) => {
+      $('battery').textContent = `${e.target.value.getUint8(0)}%`;
+    });
+    await state.batteryCh.startNotifications();
+    log('Battery Level 通知已启用');
+  } catch (e) {
+    log(`电量读取失败：${e.message}`, 'err');
+  }
+
+  /* 自定义服务 */
+  const svc = await state.server.getPrimaryService(SVC);
+  state.statusCh = await svc.getCharacteristic(CH_STATUS);
+  state.cmdCh = await svc.getCharacteristic(CH_COMMAND);
+  state.eventCh = await svc.getCharacteristic(CH_EVENT);
+
+  state.eventCh.addEventListener('characteristicvaluechanged', (e) => {
+    const v = e.target.value;
+    handleEventPacket(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+  });
+  await state.eventCh.startNotifications();
+  log('自定义事件通知已订阅', 'ok');
+
+  await setKeyEventStream(state.keyEventStreamDesired, false);
+  showStatus(await state.statusCh.readValue());
+  state.reconnectAttempts = 0;
+  setConnected(true);
+}
+
+async function connect() {
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [
+        { namePrefix: 'BinaryKeyboard' },
+        { services: [SVC] },
+      ],
+      optionalServices: [BATT_SVC, SVC],
+    });
+    if (state.listenerDevice !== device) {
+      device.addEventListener('gattserverdisconnected', () => {
+        log('GATT 已断开', 'err');
+        setConnected(false);
+        if (!state.manualDisconnect) scheduleAutoReconnect();
+      });
+      state.listenerDevice = device;
+    }
+    state.device = device;
+    state.manualDisconnect = false;
+    state.reconnectAttempts = 0;
+    log(`已选择 ${device.name || device.id}`);
+    await connectServices();
+  } catch (e) {
+    log(`连接失败：${e.message}`, 'err');
+  }
+}
+
+async function writeCmd(bytes) {
+  if (!state.cmdCh) return;
+  try {
+    await state.cmdCh.writeValueWithoutResponse(bytes);
+    log(`已写入命令 ${[...bytes].map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
+  } catch (e) {
+    log(`命令写入失败：${e.message}`, 'err');
+  }
+}
+
+$('connect').addEventListener('click', connect);
+$('disconnect').addEventListener('click', () => {
+  state.manualDisconnect = true;
+  if (state.reconnectTimer !== null) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+  state.device?.gatt?.disconnect();
+});
+$('readStatus').addEventListener('click', async () => {
+  try {
+    showStatus(await state.statusCh.readValue());
+  } catch (e) { log(`读 Status 失败：${e.message}`, 'err'); }
+});
+$('emitStatus').addEventListener('click', () => writeCmd(new Uint8Array([0x10])));
+$('keyEvents').addEventListener('click', () => setKeyEventStream(!state.keyEventStreamDesired));
+$('beaconOn').addEventListener('click', () => writeCmd(new Uint8Array([0x02, 0x01])));
+$('beaconOff').addEventListener('click', () => writeCmd(new Uint8Array([0x02, 0x00])));
+$('clear').addEventListener('click', () => { state.evtCount = 0; $('evtCount').textContent = '0'; $('log').textContent = ''; });
+
+log('页面就绪。若选择框看不到设备，请确认固件为 3.2+ 且处于 BLE 模式。');
+</script>
+</body>
+</html>

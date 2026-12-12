@@ -119,6 +119,12 @@ static bool s_keyEventStreamEnabled = false;
 static uint16_t s_dropped = 0;
 static uint16_t s_notifyFail = 0;
 static uint8_t  s_rateMs = BK_EVT_RATE_LIMIT_MS;
+static uint8_t  s_lastDisconnectReason = 0;
+static uint8_t  s_resetStatus = 0;
+static uint8_t  s_advRestoreFailures = 0;
+static uint8_t  s_linkDownCount = 0;
+static uint16_t s_hidTxBusy = 0;
+static uint16_t s_hidTxFail = 0;
 
 /* 发送状态 */
 static bool s_txBusy = false;
@@ -221,6 +227,13 @@ static void BK_GATT_BuildStatus(bk_status_t *status)
     status->fw_major = KBD_VERSION_MAJOR;
     status->fw_minor = KBD_VERSION_MINOR;
     status->fw_patch = KBD_VERSION_PATCH;
+    status->last_disconnect_reason = s_lastDisconnectReason;
+    status->reset_status = s_resetStatus;
+    status->adv_restore_failures = s_advRestoreFailures;
+    status->link_down_count = s_linkDownCount;
+    status->hid_tx_busy = s_hidTxBusy;
+    status->hid_tx_fail = s_hidTxFail;
+    status->uptime_s = BK_GATT_NowMs() / 1000u;
 }
 
 /* ==================== 服务注册 ==================== */
@@ -458,6 +471,52 @@ void BK_GATT_ReportAdvState(bool enabled, bool beacon)
 {
     s_advEnabled = enabled;
     s_advBeacon = beacon;
+}
+
+void BK_GATT_ReportLinkDisconnected(uint8_t reason)
+{
+    s_lastDisconnectReason = reason;
+    if (s_linkDownCount < 0xFFu) {
+        s_linkDownCount++;
+    }
+}
+
+void BK_GATT_ReportAdvRestoreFailure(void)
+{
+    if (s_advRestoreFailures < 0xFFu) {
+        s_advRestoreFailures++;
+    }
+}
+
+void BK_GATT_SetBootResetStatus(uint8_t resetStatus)
+{
+    s_resetStatus = (uint8_t)(resetStatus & 0x07u);
+}
+
+void BK_GATT_SetBootKeepMarker(uint8_t marker)
+{
+    /* 0x80..0xBF: the last reset followed a link termination. */
+    if ((marker & 0xC0u) == 0x80u) {
+        s_lastDisconnectReason = (uint8_t)(marker & 0x3Fu);
+    }
+}
+
+void BK_GATT_ReportHidTxResult(uint8_t status)
+{
+    if (status == SUCCESS) {
+        return;
+    }
+    if (status == blePending) {
+        if (s_hidTxBusy < 0xFFFFu) {
+            s_hidTxBusy++;
+        }
+        return;
+    }
+    if (status != bleNotReady) {
+        if (s_hidTxFail < 0xFFFFu) {
+            s_hidTxFail++;
+        }
+    }
 }
 
 void BK_GATT_SetConnectionCount(uint8_t count, uint8_t maxCount)

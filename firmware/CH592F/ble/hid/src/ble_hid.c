@@ -31,6 +31,9 @@
 #define PHY_UPDATE_DELAY 1600
 #define BLE_SCAN_RSP_MAX_LEN 31
 #define BLE_ADV_MAX_LEN 31
+#define BLE_ADV_RESTORE_DELAY_MS 100u
+#define BLE_ADV_RESTORE_RETRY_MS 500u
+#define BLE_ADV_RECOVERY_DELAY_MS 1500u
 /* Flags(3) + Appearance(4) 之外，adv 里还能放的最大名称长度 */
 #define BLE_ADV_NAME_MAX (BLE_ADV_MAX_LEN - 3 - 4 - 2)
 
@@ -49,6 +52,8 @@ static bool g_auto_resume_advertising = true;
 static bool g_beacon_enabled = true;
 static bool g_beacon_active = false;
 static uint16_t g_beacon_interval = BK_ADV_BEACON_INT_DEFAULT;
+/* 断链恢复必须离开 GAP 回调上下文，等 linkDB 清理完成后重新开广播。 */
+static gapRole_States_t g_pending_app_state = GAPROLE_INIT;
 // HID 配置
 static hidDevCfg_t g_hidDevCfg = {
     BLE_HID_IDLE_TIMEOUT,  // 空闲超时
@@ -84,6 +89,11 @@ static void BLE_HID_ApplyAdvertisingParams (void);
 static void BLE_HID_ApplyBeaconParams (void);
 static bStatus_t BLE_HID_EnableNormalAdvertising (void);
 static int BLE_HID_SetBeacon (bool enable, uint16_t interval625);
+static void BLE_HID_ScheduleAdvRestore (uint32_t delayMs);
+static void BLE_HID_HandleAdvRestore (void);
+static void BLE_HID_HandleAdvRecovery (void);
+static void BLE_HID_QueueAppState (gapRole_States_t state);
+static int BLE_HID_RecordHidTxResult (int status);
 
 static const bk_adv_control_t g_advControl = {
     BLE_HID_SetBeacon
@@ -225,6 +235,84 @@ static bStatus_t BLE_HID_EnableNormalAdvertising (void) {
     return SUCCESS;
 }
 
+static void BLE_HID_ScheduleAdvRestore (uint32_t delayMs) {
+    if (!g_auto_resume_advertising || BLE_HID_IsConnected ()) {
+        return;
+    }
+
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+    tmos_start_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT,
+                     MS1_TO_SYSTEM_TIME (delayMs));
+}
+
+static void BLE_HID_HandleAdvRestore (void) {
+    bStatus_t status;
+
+    if (BLE_HID_IsConnected ()) {
+        return;
+    }
+    if (!g_auto_resume_advertising) {
+        BK_GATT_ReportAdvState (false, false);
+        return;
+    }
+
+    /*
+     * Must run outside GAPRole's state callback. On the callback path,
+     * linkDB may still count the terminating link and the stack consequently
+     * turns ADV_IND into non-connectable ADV_NONCONN_IND.
+     */
+    status = BLE_HID_EnableNormalAdvertising ();
+    if (status != SUCCESS) {
+        BK_GATT_ReportAdvRestoreFailure ();
+        tmos_start_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT,
+                         MS1_TO_SYSTEM_TIME (BLE_ADV_RESTORE_RETRY_MS));
+        return;
+    }
+
+    /* Confirm that the controller really entered advertising state. */
+    tmos_start_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT,
+                     MS1_TO_SYSTEM_TIME (BLE_ADV_RECOVERY_DELAY_MS));
+}
+
+static void BLE_HID_HandleAdvRecovery (void) {
+    uint8_t state = (g_ble_state & GAPROLE_STATE_ADV_MASK);
+
+    if (BLE_HID_IsConnected ()) {
+        return;
+    }
+    if (!g_auto_resume_advertising) {
+        BK_GATT_ReportAdvState (false, false);
+        return;
+    }
+    if (state == GAPROLE_ADVERTISING) {
+        BK_GATT_ReportAdvState (true, false);
+        return;
+    }
+
+    /* The enable request was accepted but no advertising state arrived. */
+    {
+        uint8_t disable = FALSE;
+        (void)GAPRole_SetParameter (GAPROLE_ADVERT_ENABLED,
+                                    sizeof (disable), &disable);
+    }
+    BLE_HID_ScheduleAdvRestore (BLE_ADV_RESTORE_DELAY_MS);
+}
+
+static void BLE_HID_QueueAppState (gapRole_States_t state) {
+    /*
+     * RGB, storage and logging must not execute inside the BLE stack's GAP
+     * callback. Keep only the newest state and let the BLE task deliver it.
+     */
+    g_pending_app_state = state;
+    tmos_set_event (bleHidTaskId, BLE_HID_APP_STATE_EVT);
+}
+
+static int BLE_HID_RecordHidTxResult (int status) {
+    BK_GATT_ReportHidTxResult ((uint8_t)status);
+    return status;
+}
+
 /**
  * @brief 断链后的统一清理
  *
@@ -239,10 +327,13 @@ static void BLE_HID_HandleLinkTerminated (uint8_t reason) {
     tmos_stop_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT);
     tmos_stop_task (bleHidTaskId, BLE_HID_PARAM_UPDATE_EVT);
     BK_GATT_OnDisconnected (connHandle);
+    BK_GATT_ReportLinkDisconnected (reason);
     BK_GATT_SetConnectionCount (0, PERIPHERAL_MAX_CONNECTION);
     g_conn_handle = GAP_CONNHANDLE_INIT;
     g_beacon_active = false;
     BK_GATT_ReportAdvState (false, false);
+    /* Survive an unexpected reset long enough for the next Status read. */
+    SYS_ResetKeepBuf ((uint8_t)(0x80u | (reason & 0x3Fu)));
     LOG_I (TAG, "Disconnected, handle=%d reason=%02X", connHandle, reason);
 }
 
@@ -328,13 +419,14 @@ int BLE_HID_Init (ble_hid_callbacks_t *pCBs) {
     // 设置 GAP 特性
     GGS_SetParameter (GGS_DEVICE_NAME_ATT, GAP_DEVICE_NAME_LEN, (void *)g_attDeviceName);
 
-    // 设置连接参数（对齐官方示例：intervalMin=6, intervalMax=9, latency=20, timeout=300）
+    // 设置初始连接参数，后续再请求同一组值。初始 3 秒超时过短，
+    // 一次协议栈瞬时停顿就会被主机判为监督超时。
     {
         gapPeriConnectParams_t connParams;
-        connParams.intervalMin = 6;
-        connParams.intervalMax = 9;
-        connParams.latency = 20;
-        connParams.timeout = 300;
+        connParams.intervalMin = BLE_CONN_INT_MIN;
+        connParams.intervalMax = BLE_CONN_INT_MAX;
+        connParams.latency = BLE_SLAVE_LATENCY;
+        connParams.timeout = BLE_CONN_TIMEOUT;
         GGS_SetParameter (GGS_PERI_CONN_PARAM_ATT, sizeof (gapPeriConnectParams_t), &connParams);
     }
 
@@ -429,6 +521,24 @@ uint16_t BLE_HID_ProcessEvent (uint8_t task_id, uint16_t events) {
         return (events ^ BLE_HID_PHY_UPDATE_EVT);
     }
 
+    if (events & BLE_HID_ADV_RESTORE_EVT) {
+        BLE_HID_HandleAdvRestore ();
+        return (events ^ BLE_HID_ADV_RESTORE_EVT);
+    }
+
+    if (events & BLE_HID_ADV_RECOVERY_EVT) {
+        BLE_HID_HandleAdvRecovery ();
+        return (events ^ BLE_HID_ADV_RECOVERY_EVT);
+    }
+
+    if (events & BLE_HID_APP_STATE_EVT) {
+        gapRole_States_t state = g_pending_app_state;
+        if (g_pCallbacks && g_pCallbacks->onStateChange) {
+            g_pCallbacks->onStateChange (state);
+        }
+        return (events ^ BLE_HID_APP_STATE_EVT);
+    }
+
     return 0;
 }
 
@@ -444,6 +554,8 @@ static void BLE_HID_ProcessTMOSMsg (tmos_event_hdr_t *pMsg) {
 int BLE_HID_StartAdvertising (void) {
     g_auto_resume_advertising = true;
     g_beacon_active = false;
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
     if (BLE_HID_EnableNormalAdvertising() != SUCCESS) {
         return -1;
     }
@@ -458,12 +570,18 @@ int BLE_HID_StopAdvertising (void) {
 
     LOG_I (TAG, "Stop advertising");
     g_beacon_active = false;
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
     BK_GATT_ReportAdvState (false, false);
     return 0;
 }
 
 void BLE_HID_SetAutoResumeAdvertising (bool enable) {
     g_auto_resume_advertising = enable;
+    if (!enable) {
+        tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
+        tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+    }
     LOG_I (TAG, "Auto advertising=%d", enable ? 1 : 0);
 }
 
@@ -521,7 +639,8 @@ int BLE_HID_SendKeyboardReport (uint8_t modifier, uint8_t *keys, uint8_t key_cou
         memcpy (&buf[2], keys, count);
     }
 
-    return HidDev_Report (HID_RPT_ID_KEY_IN, HID_REPORT_TYPE_INPUT, 8, buf);
+    return BLE_HID_RecordHidTxResult (
+        HidDev_Report (HID_RPT_ID_KEY_IN, HID_REPORT_TYPE_INPUT, 8, buf));
 }
 
 int BLE_HID_SendMouseReport (uint8_t buttons, int8_t x, int8_t y, int8_t wheel) {
@@ -535,7 +654,8 @@ int BLE_HID_SendMouseReport (uint8_t buttons, int8_t x, int8_t y, int8_t wheel) 
     buf[2] = (uint8_t)y;
     buf[3] = (uint8_t)wheel;
 
-    return HidDev_Report (HID_RPT_ID_MOUSE_IN, HID_REPORT_TYPE_INPUT, 4, buf);
+    return BLE_HID_RecordHidTxResult (
+        HidDev_Report (HID_RPT_ID_MOUSE_IN, HID_REPORT_TYPE_INPUT, 4, buf));
 }
 
 int BLE_HID_SendConsumerReport (uint16_t key) {
@@ -547,7 +667,8 @@ int BLE_HID_SendConsumerReport (uint16_t key) {
     buf[0] = LO_UINT16 (key);
     buf[1] = HI_UINT16 (key);
 
-    return HidDev_Report (HID_RPT_ID_CONSUMER_IN, HID_REPORT_TYPE_INPUT, 2, buf);
+    return BLE_HID_RecordHidTxResult (
+        HidDev_Report (HID_RPT_ID_CONSUMER_IN, HID_REPORT_TYPE_INPUT, 2, buf));
 }
 
 uint8_t BLE_HID_GetKeyboardLEDs (void) {
@@ -614,12 +735,13 @@ static void BLE_HID_EvtCallback (uint8_t evt) {
 
 static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pEvent) {
     bool linkTerminated = false;
+    uint8_t opcode = (pEvent != NULL) ? pEvent->gap.opcode : 0xFFu;
 
     /*
      * 断链可能发生在 CONNECTED（回到 WAITING）或 CONNECTED_ADV
      * （直接回到 ADVERTISING），因此先按事件做统一清理。
      */
-    if (pEvent->gap.opcode == GAP_LINK_TERMINATED_EVENT &&
+    if (opcode == GAP_LINK_TERMINATED_EVENT &&
         g_conn_handle != GAP_CONNHANDLE_INIT) {
         BLE_HID_HandleLinkTerminated (pEvent->linkTerminate.reason);
         linkTerminated = true;
@@ -641,25 +763,29 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
         if (linkTerminated) {
             /*
              * CONNECTED_ADV 断链后，库直接进入 ADVERTISING 状态，但
-             * AdvEnabled 已被清零。这里只恢复一次普通可连接广播。
+             * AdvEnabled 已被清零。不能在 GAP 回调中立即恢复，否则
+             * linkDB 的旧计数会让库选择不可连接广播。
              */
             if (g_auto_resume_advertising) {
-                (void)BLE_HID_EnableNormalAdvertising ();
+                BLE_HID_ScheduleAdvRestore (BLE_ADV_RESTORE_DELAY_MS);
             } else {
                 BK_GATT_ReportAdvState (false, false);
                 LOG_I (TAG, "Advertising restart suppressed");
             }
-        } else if (pEvent->gap.opcode == GAP_MAKE_DISCOVERABLE_DONE_EVENT) {
+        } else if (opcode == GAP_MAKE_DISCOVERABLE_DONE_EVENT) {
             LOG_I (TAG, "Advertising");
+            BK_GATT_ReportAdvState (true, false);
         }
         break;
 
     case GAPROLE_CONNECTED:
     case GAPROLE_CONNECTED_ADV:
-        if (pEvent->gap.opcode == GAP_LINK_ESTABLISHED_EVENT) {
+        if (opcode == GAP_LINK_ESTABLISHED_EVENT) {
             gapEstLinkReqEvent_t *event = (gapEstLinkReqEvent_t *)pEvent;
             g_conn_handle = event->connectionHandle;
 
+            tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
+            tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
             BK_GATT_OnConnected (g_conn_handle);
             BK_GATT_SetConnectionCount (1, PERIPHERAL_MAX_CONNECTION);
 
@@ -701,7 +827,7 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
                 LOG_I (TAG, "Beacon disabled");
             }
         } else if ((newState & GAPROLE_STATE_ADV_MASK) == GAPROLE_CONNECTED_ADV &&
-                   pEvent->gap.opcode == GAP_MAKE_DISCOVERABLE_DONE_EVENT) {
+                   opcode == GAP_MAKE_DISCOVERABLE_DONE_EVENT) {
             LOG_I (TAG, "Connected advertising");
             g_beacon_active = true;
             BK_GATT_ReportAdvState (true, true);
@@ -711,12 +837,12 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
     case GAPROLE_WAITING:
         tmos_stop_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT);
 
-        if (pEvent->gap.opcode == GAP_END_DISCOVERABLE_DONE_EVENT) {
+        if (opcode == GAP_END_DISCOVERABLE_DONE_EVENT) {
             LOG_I (TAG, "Advertising timeout");
         }
 
         if (g_auto_resume_advertising) {
-            (void)BLE_HID_EnableNormalAdvertising ();
+            BLE_HID_ScheduleAdvRestore (BLE_ADV_RESTORE_DELAY_MS);
         } else {
             BK_GATT_ReportAdvState (false, false);
             LOG_I (TAG, "Advertising restart suppressed");
@@ -724,15 +850,13 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
         break;
 
     case GAPROLE_ERROR:
-        LOG_W (TAG, "Error %02X", pEvent->gap.opcode);
+        LOG_W (TAG, "Error %02X", opcode);
         break;
 
     default:
         break;
     }
 
-    // 调用外部回调
-    if (g_pCallbacks && g_pCallbacks->onStateChange) {
-        g_pCallbacks->onStateChange (newState);
-    }
+    /* 外部回调由 BLE task 延后执行，避免 RGB/存储代码阻塞协议栈。 */
+    BLE_HID_QueueAppState (newState);
 }
