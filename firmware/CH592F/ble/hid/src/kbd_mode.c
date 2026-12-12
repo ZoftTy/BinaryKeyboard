@@ -21,6 +21,7 @@
 #include "ws2812.h"
 #include "ble_rtc.h"
 #include "ble_sleep.h"
+#include "bk_gatt_service.h"
 #include <string.h>
 
 #define TAG "MODE"
@@ -646,6 +647,12 @@ bool KBD_Mode_CanEnterLowPower(void)
         return false;
     }
 
+    /* 自定义事件尚未发出时不进入低功耗，避免事件被休眠打断 */
+    if (BK_GATT_ShouldBlockSleep())
+    {
+        return false;
+    }
+
     return true;
 }
 
@@ -694,6 +701,7 @@ static void KBD_Mode_EnterLightSleep(void)
     g_wake_requested = false;
     if (g_current_mode == KBD_WORK_MODE_BLE)
     {
+        BK_GATT_SetLightSleep (true);
         /* A previous DEEP timer cancellation may have disabled the shared RTC
          * trigger. Restore the stack-owned wake source before enabling sleep. */
         HAL_SleepInit();
@@ -725,6 +733,7 @@ static void KBD_Mode_ExitLightSleep(void)
     g_pm_state = KBD_PM_ACTIVE;
     g_wake_requested = false;
     CH59x_LowPowerSetEnabled(0u);
+    BK_GATT_SetLightSleep (false);
     LOG_I(TAG, "exit LIGHT");
 
     KBD_Mode_CancelDeepSleepCheck();
@@ -753,6 +762,7 @@ static void KBD_Mode_EnterDeepSleep(void)
     LOG_I(TAG, "enter DEEP (shutdown)");
     g_pm_state = KBD_PM_DEEP;
     g_wake_requested = false;
+    BK_GATT_SetLightSleep (false);
     CH59x_LowPowerSetEnabled(0u);
     g_sleep_wake_suppress_fn = 0xFF;
     KBD_Mode_CancelDeepSleepCheck();

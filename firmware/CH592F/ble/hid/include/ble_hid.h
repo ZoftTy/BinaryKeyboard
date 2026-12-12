@@ -83,6 +83,19 @@ void BLE_HID_SetAutoResumeAdvertising(bool enable);
 int BLE_HID_Disconnect(void);
 
 /**
+ * @brief 启用或停止连接态路标广播（D 方案）
+ *
+ * 连接建立后保持低占空比广播。由于固件仍为单连接，协议栈在
+ * 达到连接上限时会自动把广播降级为不可连接广播；此时浏览器
+ * 能在设备选择框看到设备，并附着到 Windows 已建立的链路。
+ *
+ * @param enable      true=连接时保持广播，false=连接时停止广播
+ * @param interval625 广播间隔，单位 0.625ms；0 表示使用默认值
+ * @return 0 成功
+ */
+int BLE_HID_SetBeaconAdvertising(bool enable, uint16_t interval625);
+
+/**
  * @brief 获取连接状态
  * @return true 已连接，false 未连接
  */

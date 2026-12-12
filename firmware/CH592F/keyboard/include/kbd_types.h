@@ -53,6 +53,10 @@ extern "C"
 #define KBD_SEAMLESS_WAKE_ENABLED  0xA5u
 #define KBD_SEAMLESS_WAKE_DISABLED 0x5Au
 
+/** 低电量事件触发阈值（百分比），及重新武装的回升阈值 */
+#define KBD_LOW_BATTERY_EVENT_LEVEL  10u
+#define KBD_LOW_BATTERY_REARM_LEVEL  15u
+
 /**
  * @brief 设备信息常量
  */

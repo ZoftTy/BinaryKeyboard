@@ -117,6 +117,11 @@ set(CH592_BLE_PROFILE_SOURCES
     ble/profile/src/scanparamservice.c
 )
 
+set(CH592_BLE_VENDOR_SOURCES
+    # BLE – vendor 自定义服务
+    ble/vendor/src/bk_gatt_service.c
+)
+
 set(CH592_KEYBOARD_SOURCES
     # Keyboard
     keyboard/src/kbd_command.c
@@ -160,6 +165,7 @@ set(CH592_SOURCES
     ${CH592_BLE_CORE_SOURCES}
     ${CH592_BLE_HID_SOURCES}
     ${CH592_BLE_PROFILE_SOURCES}
+    ${CH592_BLE_VENDOR_SOURCES}
     ${CH592_KEYBOARD_SOURCES}
     ${CH592_USB_SOURCES}
     ${CH592_VENDOR_DRIVER_SOURCES}
@@ -184,6 +190,7 @@ set(CH592_INCLUDE_DIRS
     ble/hid/include
     ble/profile/include
     ble/core/include
+    ble/vendor/include
     keyboard/include
 )
 

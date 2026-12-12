@@ -13,9 +13,11 @@
 #include "kbd_mode.h"
 #include "kbd_log.h"
 #include "hal_utils.h"
+#include "kbd_battery.h"
 #include "key.h"
 #include "encoder.h"
 #include "debug.h"
+#include "bk_gatt_service.h"
 #include <string.h>
 
 #define TAG "CORE"
@@ -39,6 +41,8 @@ static uint8_t s_momentary_layer_active[KBD_MAX_KEYS] = {0};
 static uint8_t s_momentary_restore_layer[KBD_MAX_KEYS] = {0};
 /** Latest complete keyboard state has not yet been accepted by the transport. */
 static uint8_t s_keyboard_report_dirty = 1;
+/** 低电量事件沿：1=已在本轮低电量区间内上报过 */
+static uint8_t s_battery_low_reported = 0;
 
 static const uint8_t s_modifier_bits[8] = {
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
@@ -69,6 +73,7 @@ static void ExecuteFnAction(kbd_fn_action_t action, uint8_t param);
 static void OnModeChange(kbd_work_mode_t new_mode);
 static void OnConnStateChange(kbd_conn_state_t state);
 static void OnLedReport(uint8_t leds);
+static void UpdateBatteryLowEvent(void);
 
 /*============================================================================*/
 /* 模式管理回调结构 */
@@ -100,6 +105,8 @@ void KBD_Core_Process(void)
 {
     key_event_t key_evt;
     fnkey_event_t fn_evt;
+
+    UpdateBatteryLowEvent();
 
     Key_ServiceDeepWakeKeys(KBD_Mode_IsInputReady() ? 1u : 0u);
     if (Key_IsDeepWakeRecoveryPending())
@@ -364,6 +371,30 @@ static void OnLedReport(uint8_t leds)
     /* 可在此控制物理 LED 指示灯 */
 }
 
+/**
+ * @brief 低电量事件沿检测
+ *
+ * 只在电平首次跌破阈值时上报一次，回到阈值以上后重新武装，
+ * 避免每轮循环刷事件。
+ */
+static void UpdateBatteryLowEvent(void)
+{
+    uint8_t level = KBD_Battery_GetLevel();
+
+    if (level <= KBD_LOW_BATTERY_EVENT_LEVEL)
+    {
+        if (!s_battery_low_reported)
+        {
+            s_battery_low_reported = 1;
+            (void)BK_GATT_EmitBatteryLow(level);
+        }
+    }
+    else if (level >= KBD_LOW_BATTERY_REARM_LEVEL)
+    {
+        s_battery_low_reported = 0;
+    }
+}
+
 /*============================================================================*/
 /* 私有函数实现 */
 /*============================================================================*/
@@ -574,6 +605,7 @@ static void SwitchLayer(uint8_t target_layer)
 
     LOG_I(TAG, "Layer -> %d", target_layer);
     KBD_Log_LayerEvent(old_layer, target_layer);
+    (void)BK_GATT_EmitLayerChanged(old_layer, target_layer);
 
     if (KBD_Macro_IsRunning())
     {
