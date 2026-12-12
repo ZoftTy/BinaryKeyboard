@@ -114,6 +114,7 @@ static bool s_advEnabled = false;
 static bool s_advBeacon = false;
 static uint16_t s_advInterval625 = BK_ADV_BEACON_INT_DEFAULT;
 static bool s_lightSleep = false;
+static bool s_keyEventStreamEnabled = false;
 
 static uint16_t s_dropped = 0;
 static uint16_t s_notifyFail = 0;
@@ -201,6 +202,9 @@ static void BK_GATT_BuildStatus(bk_status_t *status)
     if (BK_GATT_IsTxBusy()) {
         flags |= BK_STATUS_FLAG_GATT_TX_BUSY;
     }
+    if (s_keyEventStreamEnabled) {
+        flags |= BK_STATUS_FLAG_KEY_EVENT_STREAM;
+    }
 
     memset(status, 0, sizeof(*status));
     status->version = BK_GATT_PROTO_VERSION;
@@ -236,6 +240,7 @@ void BK_GATT_Init(const bk_adv_control_t *advCtl)
     s_dropped = 0;
     s_notifyFail = 0;
     s_pendingSince = 0;
+    s_keyEventStreamEnabled = false;
 
     s_taskId = TMOS_ProcessEventRegister(BK_GATT_ProcessEvent);
     if (s_taskId == TASK_NO_TASK) {
@@ -392,6 +397,16 @@ static void BK_GATT_HandleCommand(const uint8_t *pValue, uint16_t len)
         LOG_I(TAG, "Counters cleared");
         break;
 
+    case BK_CMD_SET_KEY_EVENTS:
+        if (len < 2u) {
+            LOG_W(TAG, "Cmd key events: bad len");
+            return;
+        }
+        s_keyEventStreamEnabled = pValue[1] != 0u;
+        LOG_I(TAG, "Key events=%d", s_keyEventStreamEnabled ? 1 : 0);
+        (void)BK_GATT_EmitDeviceStatus();
+        break;
+
     case BK_CMD_EMIT_STATUS:
         (void)BK_GATT_EmitDeviceStatus();
         break;
@@ -416,6 +431,7 @@ void BK_GATT_OnConnected(uint16_t connHandle)
     s_retry = 0;
     s_fragOffset = 0;
     s_pendingSince = 0;
+    s_keyEventStreamEnabled = false;
     LOG_I(TAG, "Connected handle=%d", connHandle);
 }
 
@@ -433,6 +449,7 @@ void BK_GATT_OnDisconnected(uint16_t connHandle)
     s_txBusy = false;
     s_retry = 0;
     s_pendingSince = 0;
+    s_keyEventStreamEnabled = false;
     LOG_I(TAG, "Disconnected handle=%d q=%d", connHandle,
           BK_GATT_GetQueueDepth());
 }
@@ -469,6 +486,11 @@ bool BK_GATT_IsSubscribed(void)
 
     cfg = GATTServApp_ReadCharCfg(s_connHandle, s_eventCharCfg);
     return (cfg & GATT_CLIENT_CFG_NOTIFY) ? true : false;
+}
+
+bool BK_GATT_IsKeyEventStreamEnabled(void)
+{
+    return s_keyEventStreamEnabled;
 }
 
 bool BK_GATT_HasPending(void)
@@ -587,6 +609,27 @@ int BK_GATT_EmitBatteryLow(uint8_t level)
     payload[0] = level;
     payload[1] = (uint8_t)KBD_Battery_GetChargeState();
     return BK_GATT_EmitEvent(BK_EVT_BATTERY_LOW, payload, sizeof(payload));
+}
+
+int BK_GATT_EmitKeyEvent(uint8_t keyId, uint8_t state,
+                         uint8_t actionType, uint8_t modifier,
+                         uint8_t param1, uint8_t param2)
+{
+    bk_key_event_payload_t payload;
+
+    if (!s_keyEventStreamEnabled) {
+        return -2;
+    }
+
+    payload.key_id = keyId;
+    payload.state = state;
+    payload.action_type = actionType;
+    payload.modifier = modifier;
+    payload.param1 = param1;
+    payload.param2 = param2;
+    payload.layer = KBD_GetCurrentLayer();
+    return BK_GATT_EmitEvent(BK_EVT_KEY_EVENT, (const uint8_t *)&payload,
+                             (uint8_t)sizeof(payload));
 }
 
 /* ==================== 发送 ==================== */

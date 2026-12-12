@@ -664,6 +664,17 @@ static bool KBD_Mode_CanEnterDeepSleep(void)
         return false;
     }
 
+    /*
+     * BLE remains usable while the stack is in LIGHT, but automatic DEEP
+     * intentionally tears the link down and performs Shutdown.  Respect an
+     * active host session instead of treating silence as a reason to
+     * disconnect it.  DEEP becomes eligible again after the host disconnects.
+     */
+    if ((g_current_mode == KBD_WORK_MODE_BLE) && KBD_Mode_IsConnected())
+    {
+        return false;
+    }
+
     /* 仅在 USB 已真正完成枚举时阻止 Shutdown；单纯供电不再拦休眠。 */
     if (KBD_Mode_USB_HasProtocolHandshake())
     {

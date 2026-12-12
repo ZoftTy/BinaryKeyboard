@@ -6,7 +6,7 @@ env:
 on:
   push:
     branches:
-      - codex/ch592-d-ci
+      - codex/ch592-keyevents-ci
   pull_request:
     branches:
       - main

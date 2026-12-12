@@ -89,6 +89,11 @@ void BK_GATT_SetLightSleep(bool active);
 bool BK_GATT_IsSubscribed(void);
 
 /**
+ * @brief 查询页面是否已显式开启物理按键事件流
+ */
+bool BK_GATT_IsKeyEventStreamEnabled(void);
+
+/**
  * @brief 查询是否有待发送事件（用于休眠门控）
  */
 bool BK_GATT_HasPending(void);
@@ -127,7 +132,21 @@ int BK_GATT_EmitLayerChanged(uint8_t oldLayer, uint8_t newLayer);
 int BK_GATT_EmitBatteryLow(uint8_t level);
 
 /**
- * @brief 通用事件入队（供后续宏事件扩展使用）
+ * @brief 推送一条物理按键事件（仅在事件流开启且有订阅者时产生）
+ * @param keyId      普通/旋钮虚拟键索引；FN 使用 0x80 + id
+ * @param state      bk_key_event_state_t
+ * @param actionType 映射动作类型
+ * @param modifier   动作修饰/操作字段
+ * @param param1     动作参数 1
+ * @param param2     动作参数 2
+ * @return 0 已入队，-1 未订阅/队列满，-2 事件流未开启
+ */
+int BK_GATT_EmitKeyEvent(uint8_t keyId, uint8_t state,
+                         uint8_t actionType, uint8_t modifier,
+                         uint8_t param1, uint8_t param2);
+
+/**
+ * @brief 通用事件入队
  * @param type    事件类型
  * @param payload 负载，可为 NULL
  * @param len     负载长度，<= BK_EVT_MAX_PAYLOAD

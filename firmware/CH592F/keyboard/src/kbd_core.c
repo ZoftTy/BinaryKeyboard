@@ -126,6 +126,17 @@ void KBD_Core_Process(void)
         return;
     }
 
+    /*
+     * FN keys are control keys and must keep working while HID is offline.
+     * In particular, FN1 must be able to leave BLE advertising/USB-unconfigured
+     * states, and FN2 must be able to clear a stale bond without a live HID
+     * endpoint.  Deep-wake recovery still returns above and never replays them.
+     */
+    while (FnKey_GetEvent(&fn_evt))
+    {
+        KBD_Core_HandleFnEvent(&fn_evt);
+    }
+
     if (!KBD_Mode_IsInputReady())
     {
         DiscardQueuedInput();
@@ -158,11 +169,6 @@ void KBD_Core_Process(void)
         }
     }
 
-    /* 处理 FN 按键事件 */
-    while (FnKey_GetEvent(&fn_evt))
-    {
-        KBD_Core_HandleFnEvent(&fn_evt);
-    }
 }
 
 /**
@@ -232,6 +238,9 @@ void KBD_Core_HandleKeyEvent(const key_event_t *evt)
 
     LOG_D(TAG, "key %d %s", evt->key, pressed ? "press" : "release");
     KBD_Log_KeyEvent(evt->key, pressed ? 1 : 0, action->type, action->param1);
+    (void)BK_GATT_EmitKeyEvent(
+        evt->key, pressed ? BK_KEY_EVT_PRESS : BK_KEY_EVT_RELEASE,
+        action->type, action->modifier, action->param1, action->param2);
     ExecuteKeyAction(evt->key, action, pressed);
 
     if (!pressed)
@@ -258,6 +267,9 @@ void KBD_Core_HandleFnEvent(const fnkey_event_t *evt)
     {
         LOG_D(TAG, "FN%d long", evt->id + 1);
         KBD_Log_FnEvent(evt->id, 1, entry->long_action, entry->long_param);
+        (void)BK_GATT_EmitKeyEvent(
+            (uint8_t)(BK_KEY_EVENT_FN_ID_BASE + evt->id), BK_KEY_EVT_FN_LONG,
+            entry->long_action, 0, entry->long_param, 0);
         if (entry->long_action == KBD_FN_SLEEP)
         {
             KBD_Mode_SuppressWakeForFn(evt->id);
@@ -268,6 +280,9 @@ void KBD_Core_HandleFnEvent(const fnkey_event_t *evt)
     {
         LOG_D(TAG, "FN%d click", evt->id + 1);
         KBD_Log_FnEvent(evt->id, 0, entry->click_action, entry->click_param);
+        (void)BK_GATT_EmitKeyEvent(
+            (uint8_t)(BK_KEY_EVENT_FN_ID_BASE + evt->id), BK_KEY_EVT_FN_CLICK,
+            entry->click_action, 0, entry->click_param, 0);
         ExecuteFnAction((kbd_fn_action_t)entry->click_action, entry->click_param);
     }
 }

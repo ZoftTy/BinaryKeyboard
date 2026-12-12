@@ -78,13 +78,36 @@ extern "C" {
 
 typedef enum
 {
-    BK_EVT_MACRO_TRIGGERED = 0x01, /* 预留：宏触发（本阶段不产生） */
+    BK_EVT_MACRO_TRIGGERED = 0x01, /* 预留：宏触发（当前不产生） */
     BK_EVT_LAYER_CHANGED   = 0x02, /* 层切换 */
     BK_EVT_BATTERY_LOW     = 0x03, /* 电量低 */
     BK_EVT_CUSTOM_TEXT     = 0x04, /* 预留：用户显式配置的文本 */
     BK_EVT_DEVICE_STATUS   = 0x05, /* 设备状态快照 */
+    BK_EVT_KEY_EVENT       = 0x06, /* 已启用的物理按键事件流 */
     BK_EVT_FRAGMENT        = 0x10, /* 分片：负载超出单包容量时使用 */
 } bk_event_type_t;
+
+/* KEY_EVENT 负载：仅在页面显式开启后产生，不保存输入历史。 */
+typedef enum
+{
+    BK_KEY_EVT_PRESS    = 0x00,
+    BK_KEY_EVT_RELEASE  = 0x01,
+    BK_KEY_EVT_FN_CLICK = 0x02,
+    BK_KEY_EVT_FN_LONG  = 0x03,
+} bk_key_event_state_t;
+
+#define BK_KEY_EVENT_FN_ID_BASE 0x80u
+
+typedef struct __attribute__((packed))
+{
+    uint8_t key_id;      /* K1..Kn / 旋钮虚拟键；FN 为 0x80 + id */
+    uint8_t state;       /* bk_key_event_state_t */
+    uint8_t action_type; /* kbd_action_t.type 或 kbd_fn_action_t */
+    uint8_t modifier;
+    uint8_t param1;
+    uint8_t param2;
+    uint8_t layer;
+} bk_key_event_payload_t;
 
 /*
  * 分片包（当原始包超过 MTU-3 时，把原始包切成多个通知发送）:
@@ -144,6 +167,8 @@ typedef struct __attribute__((packed))
 typedef char bk_status_layout_must_be_18[(sizeof(bk_status_t) == 18u) ? 1 : -1];
 typedef char bk_device_status_layout_must_be_12[
     (sizeof(bk_device_status_payload_t) == 12u) ? 1 : -1];
+typedef char bk_key_event_layout_must_be_7[
+    (sizeof(bk_key_event_payload_t) == 7u) ? 1 : -1];
 
 /* Status / DEVICE_STATUS 的 flags 位定义 */
 typedef enum
@@ -154,6 +179,7 @@ typedef enum
     BK_STATUS_FLAG_LIGHT_SLEEP     = 0x08, /* LIGHT 休眠中 */
     BK_STATUS_FLAG_EVENT_CCCD      = 0x10, /* 有客户端订阅了事件 */
     BK_STATUS_FLAG_GATT_TX_BUSY    = 0x20, /* 事件发送队列非空 */
+    BK_STATUS_FLAG_KEY_EVENT_STREAM = 0x40, /* 物理按键事件流已开启 */
 } bk_status_flag_t;
 
 /* ==================== Command ==================== */
@@ -163,6 +189,7 @@ typedef enum
     BK_CMD_SET_ADV_INTERVAL = 0x01, /* u16 ms（200-5000），设置路标广播间隔 */
     BK_CMD_SET_BEACON       = 0x02, /* u8 0/1，启用或停止连接态路标广播 */
     BK_CMD_CLEAR_COUNTERS   = 0x03, /* 无参数，清零 dropped / notify_fail */
+    BK_CMD_SET_KEY_EVENTS   = 0x04, /* u8 0/1，启用或停止物理按键事件流 */
     BK_CMD_EMIT_STATUS      = 0x10, /* 无参数，立即推送一条 DEVICE_STATUS */
 } bk_command_t;
 
