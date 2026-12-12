@@ -34,6 +34,11 @@
 #define BLE_ADV_RESTORE_DELAY_MS 100u
 #define BLE_ADV_RESTORE_RETRY_MS 500u
 #define BLE_ADV_RECOVERY_DELAY_MS 1500u
+#define BLE_ADV_DISABLE_SETTLE_MS 80u
+#define BLE_ADV_RESTORE_MAX_ATTEMPTS 6u
+#define BLE_BEACON_RESUME_DELAY_MS 10000u
+#define BLE_SECURITY_RETRY_MS 1000u
+#define BLE_SECURITY_MAX_ATTEMPTS 2u
 /* Flags(3) + Appearance(4) 之外，adv 里还能放的最大名称长度 */
 #define BLE_ADV_NAME_MAX (BLE_ADV_MAX_LEN - 3 - 4 - 2)
 
@@ -54,6 +59,10 @@ static bool g_beacon_active = false;
 static uint16_t g_beacon_interval = BK_ADV_BEACON_INT_DEFAULT;
 /* 断链恢复必须离开 GAP 回调上下文，等 linkDB 清理完成后重新开广播。 */
 static gapRole_States_t g_pending_app_state = GAPROLE_INIT;
+static uint8_t g_adv_restart_stage = 0;
+static uint8_t g_adv_restore_attempts = 0;
+static uint8_t g_security_req_attempts = 0;
+static uint16_t g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
 // HID 配置
 static hidDevCfg_t g_hidDevCfg = {
     BLE_HID_IDLE_TIMEOUT,  // 空闲超时
@@ -92,6 +101,7 @@ static int BLE_HID_SetBeacon (bool enable, uint16_t interval625);
 static void BLE_HID_ScheduleAdvRestore (uint32_t delayMs);
 static void BLE_HID_HandleAdvRestore (void);
 static void BLE_HID_HandleAdvRecovery (void);
+static void BLE_HID_HandleBeaconResume (void);
 static void BLE_HID_QueueAppState (gapRole_States_t state);
 static int BLE_HID_RecordHidTxResult (int status);
 
@@ -258,6 +268,22 @@ static void BLE_HID_HandleAdvRestore (void) {
     }
 
     /*
+     * Always stop the old advertiser first. A stale CONNECTED_ADV slot can
+     * otherwise retain ADV_NONCONN_IND even after the link is gone, leaving
+     * the blue LED blinking while Windows can no longer create a new link.
+     */
+    if (g_adv_restart_stage == 0u) {
+        uint8_t disable = FALSE;
+        (void)GAPRole_SetParameter (GAPROLE_ADVERT_ENABLED,
+                                    sizeof (disable), &disable);
+        g_adv_restart_stage = 1u;
+        tmos_start_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT,
+                         MS1_TO_SYSTEM_TIME (BLE_ADV_DISABLE_SETTLE_MS));
+        return;
+    }
+
+    g_adv_restart_stage = 0u;
+    /*
      * Must run outside GAPRole's state callback. On the callback path,
      * linkDB may still count the terminating link and the stack consequently
      * turns ADV_IND into non-connectable ADV_NONCONN_IND.
@@ -265,11 +291,18 @@ static void BLE_HID_HandleAdvRestore (void) {
     status = BLE_HID_EnableNormalAdvertising ();
     if (status != SUCCESS) {
         BK_GATT_ReportAdvRestoreFailure ();
+        g_adv_restore_attempts++;
+        if (g_adv_restore_attempts >= BLE_ADV_RESTORE_MAX_ATTEMPTS) {
+            LOG_E (TAG, "Advertising restore exhausted, reset MCU");
+            SYS_ResetExecute ();
+            return;
+        }
         tmos_start_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT,
                          MS1_TO_SYSTEM_TIME (BLE_ADV_RESTORE_RETRY_MS));
         return;
     }
 
+    g_adv_restore_attempts = 0;
     /* Confirm that the controller really entered advertising state. */
     tmos_start_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT,
                      MS1_TO_SYSTEM_TIME (BLE_ADV_RECOVERY_DELAY_MS));
@@ -286,17 +319,50 @@ static void BLE_HID_HandleAdvRecovery (void) {
         return;
     }
     if (state == GAPROLE_ADVERTISING) {
+        g_adv_restore_attempts = 0;
         BK_GATT_ReportAdvState (true, false);
         return;
     }
 
     /* The enable request was accepted but no advertising state arrived. */
-    {
-        uint8_t disable = FALSE;
-        (void)GAPRole_SetParameter (GAPROLE_ADVERT_ENABLED,
-                                    sizeof (disable), &disable);
+    g_adv_restore_attempts++;
+    if (g_adv_restore_attempts >= BLE_ADV_RESTORE_MAX_ATTEMPTS) {
+        LOG_E (TAG, "Advertising state recovery exhausted, reset MCU");
+        SYS_ResetExecute ();
+        return;
     }
+    g_adv_restart_stage = 0u;
     BLE_HID_ScheduleAdvRestore (BLE_ADV_RESTORE_DELAY_MS);
+}
+
+static void BLE_HID_HandleBeaconResume (void) {
+    uint8_t advert = TRUE;
+    bStatus_t status;
+
+    if (!g_beacon_enabled || !BLE_HID_IsConnected () ||
+        g_beacon_resume_handle == GAP_CONNHANDLE_INIT ||
+        g_beacon_resume_handle != g_conn_handle) {
+        return;
+    }
+
+    /*
+     * Delay CONNECTED_ADV until Windows has completed encryption and HID
+     * enumeration. Enabling NONCONN_IND immediately after connect can make
+     * the WCH stack miss the security-manager exchange.
+     */
+    BLE_HID_ApplyBeaconParams ();
+    status = GAPRole_SetParameter (GAPROLE_ADVERT_ENABLED,
+                                   sizeof (advert), &advert);
+    if (status != SUCCESS) {
+        LOG_W (TAG, "Delayed beacon resume failed: %02X", status);
+        g_beacon_active = false;
+        BK_GATT_ReportAdvState (false, false);
+        return;
+    }
+
+    g_beacon_active = true;
+    LOG_I (TAG, "Beacon advertising resumed after connect delay");
+    BK_GATT_ReportAdvState (true, true);
 }
 
 static void BLE_HID_QueueAppState (gapRole_States_t state) {
@@ -326,11 +392,16 @@ static void BLE_HID_HandleLinkTerminated (uint8_t reason) {
 
     tmos_stop_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT);
     tmos_stop_task (bleHidTaskId, BLE_HID_PARAM_UPDATE_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
     BK_GATT_OnDisconnected (connHandle);
     BK_GATT_ReportLinkDisconnected (reason);
     BK_GATT_SetConnectionCount (0, PERIPHERAL_MAX_CONNECTION);
     g_conn_handle = GAP_CONNHANDLE_INIT;
     g_beacon_active = false;
+    g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
+    g_adv_restart_stage = 0u;
+    g_adv_restore_attempts = 0u;
+    g_security_req_attempts = 0u;
     BK_GATT_ReportAdvState (false, false);
     /* Survive an unexpected reset long enough for the next Status read. */
     SYS_ResetKeepBuf ((uint8_t)(0x80u | (reason & 0x3Fu)));
@@ -501,13 +572,29 @@ uint16_t BLE_HID_ProcessEvent (uint8_t task_id, uint16_t events) {
 
         if ((state == GAPROLE_CONNECTED || state == GAPROLE_CONNECTED_ADV) &&
             g_conn_handle != GAP_CONNHANDLE_INIT) {
-            bStatus_t status = GAPBondMgr_PeriSecurityReq (g_conn_handle);
-
-            if (status != SUCCESS) {
-                LOG_W (TAG, "Security req failed: %02X", status);
-                tmos_start_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT, SECURITY_REQ_DELAY);
+            if (linkDB_State (g_conn_handle, LINK_ENCRYPTED)) {
+                g_security_req_attempts = 0;
+                LOG_I (TAG, "Security already active");
+            } else if (g_security_req_attempts >= BLE_SECURITY_MAX_ATTEMPTS) {
+                LOG_W (TAG, "Security not established, restart link");
+                GAPRole_TerminateLink (g_conn_handle);
             } else {
-                LOG_I (TAG, "Security req");
+                bStatus_t status;
+
+                g_security_req_attempts++;
+                status = GAPBondMgr_PeriSecurityReq (g_conn_handle);
+                if (status != SUCCESS) {
+                    LOG_W (TAG, "Security req failed: %02X attempt=%d",
+                           status, g_security_req_attempts);
+                    if (g_security_req_attempts < BLE_SECURITY_MAX_ATTEMPTS) {
+                        tmos_start_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT,
+                                         MS1_TO_SYSTEM_TIME (BLE_SECURITY_RETRY_MS));
+                    } else {
+                        GAPRole_TerminateLink (g_conn_handle);
+                    }
+                } else {
+                    LOG_I (TAG, "Security req attempt=%d", g_security_req_attempts);
+                }
             }
         }
 
@@ -529,6 +616,11 @@ uint16_t BLE_HID_ProcessEvent (uint8_t task_id, uint16_t events) {
     if (events & BLE_HID_ADV_RECOVERY_EVT) {
         BLE_HID_HandleAdvRecovery ();
         return (events ^ BLE_HID_ADV_RECOVERY_EVT);
+    }
+
+    if (events & BLE_HID_BEACON_RESUME_EVT) {
+        BLE_HID_HandleBeaconResume ();
+        return (events ^ BLE_HID_BEACON_RESUME_EVT);
     }
 
     if (events & BLE_HID_APP_STATE_EVT) {
@@ -554,8 +646,12 @@ static void BLE_HID_ProcessTMOSMsg (tmos_event_hdr_t *pMsg) {
 int BLE_HID_StartAdvertising (void) {
     g_auto_resume_advertising = true;
     g_beacon_active = false;
+    g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
+    g_adv_restart_stage = 0u;
+    g_adv_restore_attempts = 0u;
     tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
     tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
     if (BLE_HID_EnableNormalAdvertising() != SUCCESS) {
         return -1;
     }
@@ -570,8 +666,12 @@ int BLE_HID_StopAdvertising (void) {
 
     LOG_I (TAG, "Stop advertising");
     g_beacon_active = false;
+    g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
+    g_adv_restart_stage = 0u;
+    g_adv_restore_attempts = 0u;
     tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
     tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+    tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
     BK_GATT_ReportAdvState (false, false);
     return 0;
 }
@@ -581,6 +681,8 @@ void BLE_HID_SetAutoResumeAdvertising (bool enable) {
     if (!enable) {
         tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
         tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+        tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
+        g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
     }
     LOG_I (TAG, "Auto advertising=%d", enable ? 1 : 0);
 }
@@ -786,6 +888,11 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
 
             tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RESTORE_EVT);
             tmos_stop_task (bleHidTaskId, BLE_HID_ADV_RECOVERY_EVT);
+            tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
+            g_adv_restart_stage = 0u;
+            g_adv_restore_attempts = 0u;
+            g_security_req_attempts = 0u;
+            g_beacon_active = false;
             BK_GATT_OnConnected (g_conn_handle);
             BK_GATT_SetConnectionCount (1, PERIPHERAL_MAX_CONNECTION);
 
@@ -796,33 +903,19 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
             LOG_I (TAG, "Connected, handle=%d", g_conn_handle);
 
             /*
-             * D 方案核心：连接建立后重新使能广播。
-             *
-             * 协议栈在链路建立时已把 gapRole_AdvEnabled 清零，并会在此后的
-             * 广播请求里比较 linkDB_PeripheralLinkNum() 与从机连接上限：
-             *   - 未满 -> 正常 ADV_IND（便于第二主机连接）
-             *   - 已满 -> 自动降级为 ADV_NONCONN_IND（路标广播，浏览器可选择）
-             *
-             * 因此这里只需恢复开关，不需要自己判断连接数。
+             * Delay CONNECTED_ADV. Windows needs this interval for SMP and
+             * HID service enumeration; immediately adding NONCONN_IND can
+             * make the WCH stack miss security traffic and drop after ~8 s.
              */
             if (g_beacon_enabled) {
-                BLE_HID_ApplyBeaconParams ();
-                g_beacon_active = true;
-                {
-                    uint8_t advert = TRUE;
-                    bStatus_t status = GAPRole_SetParameter (
-                        GAPROLE_ADVERT_ENABLED, sizeof (uint8_t), &advert);
-                    if (status != SUCCESS) {
-                        LOG_W (TAG, "Beacon resume failed: %02X", status);
-                        g_beacon_active = false;
-                    } else {
-                        LOG_I (TAG, "Beacon advertising resumed, int=%d",
-                               g_beacon_interval);
-                    }
-                }
-                BK_GATT_ReportAdvState (g_beacon_active, g_beacon_active);
+                g_beacon_resume_handle = g_conn_handle;
+                tmos_start_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT,
+                                 MS1_TO_SYSTEM_TIME (BLE_BEACON_RESUME_DELAY_MS));
+                BK_GATT_ReportAdvState (false, false);
+                LOG_I (TAG, "Beacon resume deferred %ums",
+                       (unsigned)BLE_BEACON_RESUME_DELAY_MS);
             } else {
-                g_beacon_active = false;
+                g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
                 BK_GATT_ReportAdvState (false, false);
                 LOG_I (TAG, "Beacon disabled");
             }
@@ -836,6 +929,8 @@ static void BLE_HID_StateCallback (gapRole_States_t newState, gapRoleEvent_t *pE
 
     case GAPROLE_WAITING:
         tmos_stop_task (bleHidTaskId, BLE_HID_SECURITY_REQ_EVT);
+        tmos_stop_task (bleHidTaskId, BLE_HID_BEACON_RESUME_EVT);
+        g_beacon_resume_handle = GAP_CONNHANDLE_INIT;
 
         if (opcode == GAP_END_DISCOVERABLE_DONE_EVENT) {
             LOG_I (TAG, "Advertising timeout");

@@ -84,6 +84,7 @@ const state = {
   batteryCh: null, evtCount: 0, frags: new Map(),
   manualDisconnect: false, reconnectTimer: null, reconnectAttempts: 0,
   keyEventStreamDesired: false, listenerDevice: null,
+  connectPromise: null, reauthorizeRequired: false,
 };
 
 function log(msg, cls) {
@@ -102,6 +103,30 @@ function setConnected(on) {
   }
   $('conn').textContent = on ? '已连接' : '未连接';
   if (!on) $('keyEvents').textContent = '按键事件流：关';
+}
+
+function clearReconnectTimer() {
+  if (state.reconnectTimer !== null) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+}
+
+function resetServiceHandles() {
+  state.server = null;
+  state.eventCh = null;
+  state.cmdCh = null;
+  state.statusCh = null;
+  state.batteryCh = null;
+  setConnected(false);
+}
+
+async function discardPartialConnection() {
+  const server = state.server;
+  resetServiceHandles();
+  if (server?.connected) {
+    try { server.disconnect(); } catch {}
+  }
 }
 
 function decodeStatus(bytes) {
@@ -287,10 +312,18 @@ async function readBattery() {
 }
 
 function scheduleAutoReconnect() {
-  if (state.manualDisconnect || !state.device) return;
+  if (state.manualDisconnect || state.reauthorizeRequired || !state.device) return;
   if (state.reconnectTimer !== null) return;
+  if (state.connectPromise !== null) return;
   state.reconnectAttempts++;
-  if (state.reconnectAttempts === 1 || state.reconnectAttempts % 10 === 0) {
+  if (state.reconnectAttempts > 8) {
+    state.reauthorizeRequired = true;
+    $('connect').textContent = '重新授权设备';
+    $('connect').disabled = false;
+    log('同一授权句柄连续重连失败。请点击“重新授权设备”，在系统选择框重新选择 BinaryKeyboard。', 'err');
+    return;
+  }
+  if (state.reconnectAttempts === 1 || state.reconnectAttempts % 3 === 0) {
     log(`等待设备重新广播，自动重连第 ${state.reconnectAttempts} 次…`);
   }
   const retryDelay = state.reconnectAttempts <= 10
@@ -300,8 +333,16 @@ function scheduleAutoReconnect() {
       : 5000;
   state.reconnectTimer = setTimeout(async () => {
     state.reconnectTimer = null;
-    if (state.manualDisconnect || state.server?.connected) return;
+    if (state.manualDisconnect || state.reauthorizeRequired || state.server?.connected) return;
     try {
+      if (state.reconnectAttempts === 4) {
+        const devices = await navigator.bluetooth.getDevices();
+        const fresh = devices.find((d) => d.id === state.device.id);
+        if (fresh && fresh !== state.device) {
+          state.device = fresh;
+          log('已刷新浏览器保存的蓝牙设备句柄');
+        }
+      }
       await connectServices();
     } catch {
       scheduleAutoReconnect();
@@ -323,68 +364,114 @@ async function setKeyEventStream(on, persist = true) {
   }
 }
 
-async function connectServices() {
+async function connectServicesInternal() {
   if (!state.device) throw new Error('没有已授权设备');
-  state.server = await state.device.gatt.connect();
-  log('GATT 已连接（与 Windows HID 共用同一条链路）', 'ok');
+  let stage = 'gatt.connect';
 
-  /* 电量 */
   try {
-    const battSvc = await state.server.getPrimaryService(BATT_SVC);
-    state.batteryCh = await battSvc.getCharacteristic(BATT_CH);
-    await readBattery();
-    state.batteryCh.addEventListener('characteristicvaluechanged', (e) => {
-      $('battery').textContent = `${e.target.value.getUint8(0)}%`;
+    state.server = await state.device.gatt.connect();
+    log('GATT 已连接（与 Windows HID 共用同一条链路）', 'ok');
+
+    /* 电量服务是可选诊断项，失败不影响主连接。 */
+    try {
+      stage = 'battery service';
+      const battSvc = await state.server.getPrimaryService(BATT_SVC);
+      state.batteryCh = await battSvc.getCharacteristic(BATT_CH);
+      await readBattery();
+      state.batteryCh.addEventListener('characteristicvaluechanged', (e) => {
+        $('battery').textContent = `${e.target.value.getUint8(0)}%`;
+      });
+      stage = 'battery notifications';
+      await state.batteryCh.startNotifications();
+      log('Battery Level 通知已启用');
+    } catch (e) {
+      log(`电量读取失败：${e.message}`, 'err');
+    }
+
+    /* 自定义服务是必需项；每个失败阶段都写入日志。 */
+    stage = 'custom service discovery';
+    const svc = await state.server.getPrimaryService(SVC);
+    state.statusCh = await svc.getCharacteristic(CH_STATUS);
+    state.cmdCh = await svc.getCharacteristic(CH_COMMAND);
+    state.eventCh = await svc.getCharacteristic(CH_EVENT);
+
+    state.eventCh.addEventListener('characteristicvaluechanged', (e) => {
+      const v = e.target.value;
+      handleEventPacket(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
     });
-    await state.batteryCh.startNotifications();
-    log('Battery Level 通知已启用');
+    stage = 'event notifications';
+    await state.eventCh.startNotifications();
+    log('自定义事件通知已订阅', 'ok');
+
+    /* GATT 已可正常使用就先置为已连接；Status 读取失败不再推翻整个连接。 */
+    state.reconnectAttempts = 0;
+    state.reauthorizeRequired = false;
+    $('connect').textContent = '连接设备';
+    setConnected(true);
+
+    stage = 'key-event command';
+    await setKeyEventStream(state.keyEventStreamDesired, false);
+
+    stage = 'status read';
+    try {
+      showStatus(await state.statusCh.readValue());
+    } catch (e) {
+      log(`已连接，但首次读取 Status 失败：${e.message}`, 'err');
+    }
   } catch (e) {
-    log(`电量读取失败：${e.message}`, 'err');
+    await discardPartialConnection();
+    throw new Error(`${stage}: ${e.message}`);
   }
+}
 
-  /* 自定义服务 */
-  const svc = await state.server.getPrimaryService(SVC);
-  state.statusCh = await svc.getCharacteristic(CH_STATUS);
-  state.cmdCh = await svc.getCharacteristic(CH_COMMAND);
-  state.eventCh = await svc.getCharacteristic(CH_EVENT);
-
-  state.eventCh.addEventListener('characteristicvaluechanged', (e) => {
-    const v = e.target.value;
-    handleEventPacket(new Uint8Array(v.buffer, v.byteOffset, v.byteLength));
+async function connectServices() {
+  if (state.connectPromise !== null) return state.connectPromise;
+  state.connectPromise = connectServicesInternal().finally(() => {
+    state.connectPromise = null;
   });
-  await state.eventCh.startNotifications();
-  log('自定义事件通知已订阅', 'ok');
+  return state.connectPromise;
+}
 
-  await setKeyEventStream(state.keyEventStreamDesired, false);
-  showStatus(await state.statusCh.readValue());
-  state.reconnectAttempts = 0;
-  setConnected(true);
+function attachDisconnectHandler(device) {
+  if (state.listenerDevice === device) return;
+  device.addEventListener('gattserverdisconnected', () => {
+    if (device !== state.device) return;
+    log('GATT 已断开', 'err');
+    resetServiceHandles();
+    if (!state.manualDisconnect) scheduleAutoReconnect();
+  });
+  state.listenerDevice = device;
 }
 
 async function connect() {
+  clearReconnectTimer();
+  state.manualDisconnect = false;
+  state.reauthorizeRequired = false;
+  $('connect').textContent = '连接设备';
+
+  let device;
   try {
-    const device = await navigator.bluetooth.requestDevice({
+    device = await navigator.bluetooth.requestDevice({
       filters: [
         { namePrefix: 'BinaryKeyboard' },
         { services: [SVC] },
       ],
       optionalServices: [BATT_SVC, SVC],
     });
-    if (state.listenerDevice !== device) {
-      device.addEventListener('gattserverdisconnected', () => {
-        log('GATT 已断开', 'err');
-        setConnected(false);
-        if (!state.manualDisconnect) scheduleAutoReconnect();
-      });
-      state.listenerDevice = device;
-    }
-    state.device = device;
-    state.manualDisconnect = false;
-    state.reconnectAttempts = 0;
-    log(`已选择 ${device.name || device.id}`);
+  } catch (e) {
+    log(`连接失败：${e.message}`, 'err');
+    return;
+  }
+
+  attachDisconnectHandler(device);
+  state.device = device;
+  state.reconnectAttempts = 0;
+  log(`已选择 ${device.name || device.id}`);
+  try {
     await connectServices();
   } catch (e) {
     log(`连接失败：${e.message}`, 'err');
+    if (!state.manualDisconnect) scheduleAutoReconnect();
   }
 }
 
@@ -401,11 +488,10 @@ async function writeCmd(bytes) {
 $('connect').addEventListener('click', connect);
 $('disconnect').addEventListener('click', () => {
   state.manualDisconnect = true;
-  if (state.reconnectTimer !== null) {
-    clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = null;
-  }
+  state.reauthorizeRequired = false;
+  clearReconnectTimer();
   state.device?.gatt?.disconnect();
+  resetServiceHandles();
 });
 $('readStatus').addEventListener('click', async () => {
   try {
