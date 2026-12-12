@@ -39,6 +39,9 @@
 #define BLE_BEACON_RESUME_DELAY_MS 10000u
 #define BLE_SECURITY_RETRY_MS 1000u
 #define BLE_SECURITY_MAX_ATTEMPTS 2u
+#ifndef BLE_CONNECTED_BEACON_DEFAULT
+#define BLE_CONNECTED_BEACON_DEFAULT false
+#endif
 /* Flags(3) + Appearance(4) 之外，adv 里还能放的最大名称长度 */
 #define BLE_ADV_NAME_MAX (BLE_ADV_MAX_LEN - 3 - 4 - 2)
 
@@ -53,8 +56,13 @@ static uint16_t g_conn_handle = GAP_CONNHANDLE_INIT;
 static ble_hid_callbacks_t *g_pCallbacks = NULL;
 static uint8_t g_keyboard_leds = 0;
 static bool g_auto_resume_advertising = true;
-/* 连接态路标广播：连接建立后仍保持广播，链路层因达到连接上限自动降级为不可连接广播 */
-static bool g_beacon_enabled = true;
+/*
+ * Windows works reliably only when the BLE controller is not asked to run a
+ * second advertising state during bonding/HID traffic. Keep the 128-bit GATT
+ * service available on the existing Windows link, but stop connected-state
+ * beacon advertising by default. It remains runtime-selectable via Command.
+ */
+static bool g_beacon_enabled = BLE_CONNECTED_BEACON_DEFAULT;
 static bool g_beacon_active = false;
 static uint16_t g_beacon_interval = BK_ADV_BEACON_INT_DEFAULT;
 /* 断链恢复必须离开 GAP 回调上下文，等 linkDB 清理完成后重新开广播。 */
